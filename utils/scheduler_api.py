@@ -17,6 +17,7 @@ from utils.tgservice_api import execute_action
 from tgservice.checkin_strategies import get_strategy_display_name
 import utils.config as config_storage
 from utils.config import load_config
+from utils.task_key import task_identifier, base_identifier
 from utils.notification import NotificationError, notify_checkin_failure
 from utils.log import record_notification_failure
 from utils.log import (
@@ -179,17 +180,19 @@ async def run_checkin_task(user_telegram_id, target_type, target_identifier, tas
         elif not api_id or not api_hash:
             result = {"success": False, "message": "API ID/Hash 未配置。"}
         else:
+            target_base = base_identifier(target_identifier)
+
             if target_type == "bot":
                 target_config_item = next(
                     (
                         item
                         for item in config.get("bots", [])
-                        if isinstance(item, dict) and item.get("bot_username") == target_identifier
+                        if isinstance(item, dict) and item.get("bot_username") == target_base
                     ),
                     None,
                 )
             elif target_type == "chat":
-                chat_id_int = int(target_identifier)
+                chat_id_int = int(target_base)
                 target_config_item = next(
                     (
                         item
@@ -212,7 +215,7 @@ async def run_checkin_task(user_telegram_id, target_type, target_identifier, tas
                 )
                 strategy_display = get_strategy_display_name(effective_strategy_id)
                 execution_identifier = (
-                    int(target_identifier) if target_type == "chat" else target_identifier
+                    int(target_base) if target_type == "chat" else target_base
                 )
                 logger.info(
                     f"计划任务: 开始执行 User: {user_nickname}, Type: {target_type}, "
@@ -328,7 +331,7 @@ def _get_new_cron_trigger(task_entry, cfg, remaining_today=False):
         time_slot = random.choice(scheduler_time_slots)
 
     if not time_slot:
-        job_identifier = task_entry.get('bot_username') or task_entry.get('target_chat_id')
+        job_identifier = task_identifier(task_entry)
         logger.error(f"任务 {task_entry.get('user_telegram_id')}_{job_identifier} 无法找到有效的时间段。")
         return None
 
@@ -375,7 +378,7 @@ def _reconcile_tasks_locked(force_reschedule_ids=None):
         failed = []
         not_found = []
         task_map = {
-            f"{task.get('user_telegram_id')}_{task.get('bot_username') or task.get('target_chat_id')}": task
+            f"{task.get('user_telegram_id')}_{task_identifier(task)}": task
             for task in config.get('checkin_tasks', [])
         }
         user_map = {user.get('telegram_id'): user for user in config.get('users', [])}
@@ -418,7 +421,7 @@ def _reconcile_tasks_locked(force_reschedule_ids=None):
                     continue
 
                 target_type = 'bot' if task_entry.get('bot_username') else 'chat'
-                identifier = task_entry.get('bot_username') or task_entry.get('target_chat_id')
+                identifier = task_identifier(task_entry)
                 nickname = user_config.get('nickname', f"TGID_{user_id}")
                 scheduler.add_job(
                     run_checkin_task_sync,
@@ -449,7 +452,7 @@ def _reconcile_tasks_locked(force_reschedule_ids=None):
         if not user_config or user_config.get('status') != 'logged_in':
             continue
 
-        identifier = task_entry.get('bot_username') or task_entry.get('target_chat_id')
+        identifier = task_identifier(task_entry)
         if identifier:
             job_id = f"checkin_job_{user_telegram_id}_{identifier}"
             expected_job_ids.add(job_id)
@@ -479,13 +482,13 @@ def _reconcile_tasks_locked(force_reschedule_ids=None):
         user_telegram_id = task_entry.get('user_telegram_id')
         
         target_type = None
-        identifier = None
         if task_entry.get('bot_username'):
             target_type = 'bot'
-            identifier = task_entry.get('bot_username')
         elif task_entry.get('target_chat_id'):
             target_type = 'chat'
-            identifier = task_entry.get('target_chat_id')
+        else:
+            continue
+        identifier = task_identifier(task_entry)
 
         if not identifier: continue
         
@@ -498,7 +501,7 @@ def _reconcile_tasks_locked(force_reschedule_ids=None):
             
             chat_info = None
             if target_type == 'chat':
-                 chat_info = next((c for c in config.get('chats', []) if c.get('chat_id') == target_identifier), None)
+                 chat_info = next((c for c in config.get('chats', []) if str(c.get('chat_id')) == base_identifier(target_identifier)), None)
             display_target_name = chat_info.get('chat_title', str(target_identifier)) if chat_info else str(target_identifier)
 
             new_trigger = _get_new_cron_trigger(task_entry, config)
@@ -547,7 +550,7 @@ def _daily_reschedule_tasks_locked():
                 for task in config.get('checkin_tasks', []):
                     if task.get('user_telegram_id') != user_id:
                         continue
-                    current_identifier = str(task.get('bot_username') or task.get('target_chat_id'))
+                    current_identifier = task_identifier(task)
                     if current_identifier == identifier_str:
                         task_entry = task
                         break
@@ -556,7 +559,7 @@ def _daily_reschedule_tasks_locked():
                     new_trigger = _get_new_cron_trigger(task_entry, config)
                     if new_trigger:
                         target_type = 'bot' if task_entry.get('bot_username') else 'chat'
-                        target_identifier = task_entry.get('bot_username') or task_entry.get('target_chat_id')
+                        target_identifier = task_identifier(task_entry)
                         scheduler.modify_job(
                             job.id,
                             args=[user_id, target_type, target_identifier, task_entry]

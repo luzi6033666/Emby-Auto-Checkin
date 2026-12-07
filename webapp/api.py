@@ -28,6 +28,7 @@ from tgservice.checkin_strategies import STRATEGY_MAPPING, get_strategy_display_
 from utils.notification import NotificationError, notify_checkin_failure, send_telegram_message
 from utils.log import record_notification_failure
 from utils.common import get_masked_token
+from utils.task_key import normalize_task_tag, task_identifier, base_identifier, split_identifier, task_target
 
 api = Blueprint('api', __name__)
 logger = logging.getLogger(__name__)
@@ -291,6 +292,9 @@ def add_task():
         "user_telegram_id": user_telegram_id,
         "selected_time_slot_id": None
     }
+    task_tag = normalize_task_tag(request.form.get('task_tag', ''))
+    if task_tag:
+        new_task["task_tag"] = task_tag
 
     if selected_time_slot_id_str:
         try:
@@ -345,15 +349,15 @@ def add_task():
     if 'checkin_tasks' not in config or not isinstance(config['checkin_tasks'], list):
         config['checkin_tasks'] = []
 
-    task_exists = False
-    for t in config['checkin_tasks']:
-        if t.get('user_telegram_id') == new_task['user_telegram_id']:
-            if target_type == 'bot' and t.get('bot_username') == new_task.get('bot_username'):
-                task_exists = True
-                break
-            if target_type == 'chat' and t.get('target_chat_id') == new_task.get('target_chat_id'):
-                task_exists = True 
-                break
+    if task_tag:
+        log_target_name = f"{log_target_name}#{task_tag}"
+
+    new_identifier = task_identifier(new_task)
+    task_exists = any(
+        t.get('user_telegram_id') == new_task['user_telegram_id']
+        and task_identifier(t) == new_identifier
+        for t in config['checkin_tasks']
+    )
     
     if not task_exists:
         config['checkin_tasks'].append(new_task)
@@ -362,7 +366,7 @@ def add_task():
         logger.info(f"任务已添加: 用户 {user_nickname} -> {log_target_name}")
         return jsonify({"success": True, "message": "任务已添加，调度器将很快进行同步。"})
     else:
-        return jsonify({"success": False, "message": "该任务已存在。"}), 400
+        return jsonify({"success": False, "message": "该任务已存在（同一目标添加多个任务请填写不同的任务标签）。"}), 400
 
 @api.route('/tasks/add_batch', methods=['POST'])
 @login_required
@@ -372,6 +376,7 @@ def add_tasks_batch():
     target_identifiers = request.form.getlist('targets[]')
     selected_time_slot_id_str = request.form.get('selected_time_slot_id')
     message_content = request.form.get('message_content', '')
+    task_tag = normalize_task_tag(request.form.get('task_tag', ''))
  
     if not user_telegram_id_strs or not target_identifiers:
         return jsonify({"success": False, "message": "未选择用户或目标。"}), 400
@@ -399,6 +404,8 @@ def add_tasks_batch():
                 "user_telegram_id": user_id,
                 "selected_time_slot_id": None
             }
+            if task_tag:
+                new_task["task_tag"] = task_tag
 
             if selected_time_slot_id_str:
                 try:
@@ -415,28 +422,25 @@ def add_tasks_batch():
                 if available_slots:
                     new_task["selected_time_slot_id"] = available_slots[0]['id']
 
-            task_exists = False
             if target_type == 'bot':
                 new_task["bot_username"] = target_id_str
-                task_exists = any(
-                    t.get('user_telegram_id') == user_id and t.get('bot_username') == target_id_str
-                    for t in config['checkin_tasks']
-                )
             elif target_type == 'chat':
                 try:
-                    target_id = int(target_id_str)
-                    new_task["target_chat_id"] = target_id
+                    new_task["target_chat_id"] = int(target_id_str)
                     new_task["message_content"] = message_content
-                    task_exists = any(
-                        t.get('user_telegram_id') == user_id and t.get('target_chat_id') == target_id
-                        for t in config['checkin_tasks']
-                    )
                 except ValueError:
                     logger.warning(f"批量添加任务时跳过无效的群组ID: {target_id_str}")
                     continue
             else:
                 logger.warning(f"批量添加任务时跳过无效的目标类型: {target_type}")
                 continue
+
+            new_identifier = task_identifier(new_task)
+            task_exists = any(
+                t.get('user_telegram_id') == user_id
+                and task_identifier(t) == new_identifier
+                for t in config['checkin_tasks']
+            )
 
             if not task_exists:
                 config['checkin_tasks'].append(new_task)
@@ -471,7 +475,7 @@ def delete_tasks_batch():
     for task in config.get('checkin_tasks', []):
         task_key = (
             task.get('user_telegram_id'),
-            task.get('bot_username') or task.get('target_chat_id')
+            task_identifier(task)
         )
         
         should_delete = False
@@ -565,7 +569,7 @@ def update_task_slot():
     task_found = False
     for task in config.get('checkin_tasks', []):
         task_key_user = task.get('user_telegram_id')
-        task_key_target = str(task.get('bot_username') or task.get('target_chat_id'))
+        task_key_target = task_identifier(task)
 
         if task_key_user == user_telegram_id and task_key_target == identifier:
             task['selected_time_slot_id'] = new_slot_id
@@ -592,13 +596,12 @@ def update_task_message():
 
    try:
        user_telegram_id = int(user_telegram_id_str)
-       target_chat_id = int(identifier)
    except ValueError:
        return jsonify({"success": False, "message": "无效的ID格式。"}), 400
 
    task_found = False
    for task in config.get('checkin_tasks', []):
-       if task.get('user_telegram_id') == user_telegram_id and task.get('target_chat_id') == target_chat_id:
+       if task.get('user_telegram_id') == user_telegram_id and task_identifier(task) == identifier:
            task['message_content'] = message_content
            task_found = True
            break
@@ -636,17 +639,10 @@ def delete_task():
     
     tasks_to_keep = []
     for t in config['checkin_tasks']:
-        keep_task = True
-        if t.get('user_telegram_id') == user_telegram_id:
-            if target_type == 'bot' and t.get('bot_username') == identifier:
-                keep_task = False
-            elif target_type == 'chat':
-                try:
-                    chat_id_to_check = int(identifier)
-                    if t.get('target_chat_id') == chat_id_to_check:
-                        keep_task = False
-                except ValueError:
-                    pass
+        keep_task = not (
+            t.get('user_telegram_id') == user_telegram_id
+            and task_identifier(t) == identifier
+        )
         if keep_task:
             tasks_to_keep.append(t)
             
@@ -731,16 +727,16 @@ async def manual_action():
     
     target_config_item = None
     log_target_display_name = identifier
-    target_chat_id_int = None
+    target_base = base_identifier(identifier)
 
     if target_type == 'bot':
-        target_config_item = next((b for b in config.get('bots', []) if isinstance(b, dict) and b.get('bot_username') == identifier), None)
+        target_config_item = next((b for b in config.get('bots', []) if isinstance(b, dict) and b.get('bot_username') == target_base), None)
     elif target_type == 'chat':
         try:
-            target_chat_id_int = int(identifier)
+            target_chat_id_int = int(target_base)
             target_config_item = next((c for c in config.get('chats', []) if isinstance(c, dict) and c.get('chat_id') == target_chat_id_int), None)
             if target_config_item:
-                log_target_display_name = target_config_item.get('chat_title', identifier)
+                log_target_display_name = target_config_item.get('chat_title', target_base)
         except ValueError:
             return jsonify({"success": False, "message": "群组ID必须是数字。"}), 400
     else:
@@ -754,9 +750,12 @@ async def manual_action():
         "selected_time_slot_id": None
     }
     if target_type == 'bot':
-        task_for_manual_action["bot_username"] = identifier
+        task_for_manual_action["bot_username"] = target_base
     else:
         task_for_manual_action["target_chat_id"] = target_chat_id_int
+    _, task_tag_of_identifier = split_identifier(identifier)
+    if task_tag_of_identifier:
+        task_for_manual_action["task_tag"] = task_tag_of_identifier
 
     if target_type == 'chat' and message_content_manual is not None:
         task_for_manual_action['message_content'] = message_content_manual
@@ -768,12 +767,7 @@ async def manual_action():
                             target_config_item.get('strategy_identifier', '未知')
     strategy_display = get_strategy_display_name(effective_strategy_id)
     
-    target_entity_identifier = identifier
-    if target_type == 'chat':
-        try:
-            target_entity_identifier = int(identifier)
-        except ValueError:
-            return jsonify({"success": False, "message": "群组ID必须是数字。"}), 400
+    target_entity_identifier = target_base if target_type == 'bot' else target_chat_id_int
 
     identity = task_identity(user_telegram_id, target_type, identifier)
     state_date = beijing_today_str()
@@ -959,11 +953,12 @@ async def execute_all_tasks_internal(
         )
         target_config_item = None
         log_target_name = target_identifier
+        target_base = base_identifier(target_identifier)
 
         if target_type == "bot":
-            target_config_item = bot_map_by_username.get(target_identifier)
+            target_config_item = bot_map_by_username.get(target_base)
         elif target_type == "chat":
-            target_config_item = chat_map_by_id.get(int(target_identifier))
+            target_config_item = chat_map_by_id.get(int(target_base))
             if target_config_item:
                 log_target_name = target_config_item.get("chat_title", target_identifier)
 
@@ -1000,7 +995,7 @@ async def execute_all_tasks_internal(
                 }
             else:
                 target_entity_identifier = (
-                    int(target_identifier) if target_type == "chat" else target_identifier
+                    int(target_base) if target_type == "chat" else target_base
                 )
                 current_task_result = await execute_action(
                     session_name=user_config.get("session_name"),

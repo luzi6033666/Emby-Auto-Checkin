@@ -7,6 +7,8 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
+from utils.task_key import split_identifier, task_identifier, base_identifier
+
 logger = logging.getLogger(__name__)
 
 DATA_DIR = "data"
@@ -74,30 +76,34 @@ def task_identity(user_telegram_id, target_type, target_identifier):
     target_type = str(target_type).strip().lower()
     if target_type not in {"bot", "chat"}:
         return None
+
+    # 标识可带任务标签（形如 "123456#签到A"），用于同一目标下的多个任务。
+    # 标签不会进入 Telegram 实体查找，只会参与任务身份与每日状态主键。
+    base, tag = split_identifier(target_identifier)
     if target_type == "chat":
         try:
-            target_identifier = str(int(target_identifier))
+            base = str(int(base))
         except (TypeError, ValueError):
             return None
-    else:
-        target_identifier = str(target_identifier).strip()
-        if not target_identifier:
-            return None
-    return user_id, target_type, target_identifier
+    elif not base:
+        return None
+    normalized = f"{base}#{tag}" if tag else base
+    return user_id, target_type, normalized
 
 
 def task_identity_from_config(task_entry):
     if not isinstance(task_entry, dict):
         return None
+    identifier = task_identifier(task_entry)
+    if not identifier:
+        return None
     if task_entry.get("bot_username"):
-        return task_identity(
-            task_entry.get("user_telegram_id"), "bot", task_entry.get("bot_username")
-        )
-    if task_entry.get("target_chat_id") is not None:
-        return task_identity(
-            task_entry.get("user_telegram_id"), "chat", task_entry.get("target_chat_id")
-        )
-    return None
+        target_type = "bot"
+    elif task_entry.get("target_chat_id") is not None:
+        target_type = "chat"
+    else:
+        return None
+    return task_identity(task_entry.get("user_telegram_id"), target_type, identifier)
 
 
 def task_identity_key(identity):
@@ -301,7 +307,7 @@ def _descriptor_for_task(task_entry, config):
     if target_type == "chat":
         chats = config.get("chats", []) if isinstance(config, dict) else []
         chat = next(
-            (item for item in chats if str(item.get("chat_id")) == target_identifier), None
+            (item for item in chats if str(item.get("chat_id")) == base_identifier(target_identifier)), None
         )
         if chat:
             target_name = chat.get("chat_title", target_identifier)

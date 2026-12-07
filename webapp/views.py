@@ -10,6 +10,7 @@ from utils.log import (
     task_identity_from_config,
 )
 from utils.common import get_masked_api_credentials, get_masked_token, get_processed_bots_list, update_api_credential
+from utils.task_key import task_identifier
 from utils.tgservice_api import resolve_chat_identifier
 from tgservice.checkin_strategies import STRATEGY_DISPLAY_NAMES, get_strategy_display_name
 from utils.scheduler_api import get_scheduler_task_schedules, notify_scheduler_to_reconcile
@@ -430,6 +431,8 @@ def tasks_page():
                 task_data["today_planned_time_display"] = "未调度"
                 task_data["today_planned_time_class"] = "secondary"
 
+        task_data['identifier'] = task_identifier(task_data)
+        task_data['task_tag'] = task_data.get('task_tag', '')
         valid_tasks.append(task_data)
     
     all_strategy_display_names_for_tasks = {
